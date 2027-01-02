@@ -135,17 +135,24 @@ impl Engine {
             quiet(buffer);
         } else {
             let track_index = self.index;
-            for index in 0..buffer.len() / 2 {
-                if self.index * 2 >= self.samples.len() {
-                    buffer[index * 2] = 0.0;
-                    buffer[index * 2 + 1] = 0.0;
-                } else {
-                    buffer[index * 2] = self.samples[self.index * 2];
-                    buffer[index * 2 + 1] = self.samples[self.index * 2 + 1];
+            let frames = buffer.len() / 2;
+            self.index += frames;
+            if self.retrigger.parameters.is_some() && self.retrigger.index.is_some() {
+                self.retrigger.process(track_index, buffer);
+            } else {
+                let sample_frames = self.samples.len() / 2;
+                let avail_frames = sample_frames.saturating_sub(track_index);
+                let copy_samples = frames.min(avail_frames) * 2;
+                let total_samples = frames * 2;
+                if copy_samples > 0 {
+                    let src_start = track_index * 2;
+                    buffer[..copy_samples]
+                        .copy_from_slice(&self.samples[src_start..src_start + copy_samples]);
                 }
-                self.index += 1;
+                if copy_samples < total_samples {
+                    buffer[copy_samples..total_samples].fill(0.0);
+                }
             }
-            self.retrigger.process(track_index, buffer);
             self.trance_gate.process(track_index, buffer);
         }
     }
@@ -153,9 +160,7 @@ impl Engine {
 
 /// Fill a buffer with silence.
 pub fn quiet(buffer: &mut [f32]) {
-    for sample in buffer.iter_mut() {
-        *sample = 0.0;
-    }
+    buffer.fill(0.0);
 }
 
 #[cfg(test)]
@@ -164,7 +169,8 @@ mod tests {
 
     use rtrb::RingBuffer;
 
-    use super::Engine;
+    use super::{quiet, Engine, MessageIntoEngine};
+    use crate::core::effect::RetriggerParameters;
 
     #[test]
     fn sample_overflow() {
@@ -176,5 +182,112 @@ mod tests {
         engine.playing = true;
         engine.process(&mut buffer);
         assert_eq!(buffer, vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn playback_boundaries_and_odd_buffer() {
+        let samples = Arc::new((0..12).map(|i| (i as f32) * 0.25 + 0.5).collect::<Vec<_>>());
+        let (mut tx, into_engine) = RingBuffer::new(8);
+        let (from_engine, _) = RingBuffer::new(8);
+        let mut engine = Engine::new(samples.clone(), into_engine, from_engine);
+
+        // Paused silence clears entire buffer including trailing odd sample.
+        let mut paused = vec![0.75; 7];
+        engine.process(&mut paused);
+        assert_eq!(paused, vec![0.0; 7]);
+        assert_eq!(engine.index, 0);
+
+        // Active playback copies in-bounds frames, zeroes past-end frames,
+        // and leaves trailing odd sample untouched.
+        tx.push(MessageIntoEngine::Play).unwrap();
+        let mut buf = vec![9.0; 9]; // 4 frames + 1 trailing sample
+        engine.index = 4; // 2 frames left in 6-frame track
+        engine.process(&mut buf);
+        assert_eq!(
+            buf,
+            vec![
+                samples[8],
+                samples[9],
+                samples[10],
+                samples[11],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                9.0
+            ]
+        );
+        assert_eq!(engine.index, 8);
+
+        // Fully past end of track zeroes stereo samples without panicking.
+        let mut past = vec![3.0; 5];
+        engine.process(&mut past);
+        assert_eq!(past, vec![0.0, 0.0, 0.0, 0.0, 3.0]);
+        assert_eq!(engine.index, 10);
+
+        // Direct quiet helper zeroes all samples.
+        let mut q = vec![-1.0; 5];
+        quiet(&mut q);
+        assert_eq!(q, vec![0.0; 5]);
+    }
+
+    #[test]
+    fn engine_retrigger_and_trance_gate_chain() {
+        let samples = Arc::new(
+            (0..2048)
+                .map(|i| ((i as f32) * 0.031).sin())
+                .collect::<Vec<_>>(),
+        );
+        let (mut tx, into_engine) = RingBuffer::new(16);
+        let (from_engine, _) = RingBuffer::new(16);
+        let mut engine = Engine::new(samples.clone(), into_engine, from_engine);
+
+        let dur = 60.0 / 196.0 * 4.0 / 32.0;
+        tx.push(MessageIntoEngine::Play).unwrap();
+        tx.push(MessageIntoEngine::RetriggerOn {
+            repeat_duration: dur,
+            mix_factor: 0.9,
+        })
+        .unwrap();
+        tx.push(MessageIntoEngine::TranceGateOn {
+            gate_duration: dur,
+            mix_factor: 0.9,
+        })
+        .unwrap();
+
+        let mut buf = vec![99.0; 257]; // 128 frames + 1 odd sentinel
+        engine.process(&mut buf);
+        assert_eq!(engine.index, 128);
+        assert_eq!(buf[256].to_bits(), 99.0_f32.to_bits());
+
+        // Compare against running the track copy + effects separately.
+        let (mut tx_ref, rx_ref) = RingBuffer::new(16);
+        let (fp_ref, _) = RingBuffer::new(16);
+        let mut ref_engine = Engine::new(samples, rx_ref, fp_ref);
+        tx_ref.push(MessageIntoEngine::Play).unwrap();
+        ref_engine
+            .retrigger
+            .initialize(RetriggerParameters::new(0, dur, 0.9));
+        ref_engine
+            .trance_gate
+            .initialize(crate::core::effect::TranceGateParameters::new(dur, 0.9));
+        let mut expected = vec![99.0; 257];
+        ref_engine.retrigger.process(0, &mut expected);
+        ref_engine.trance_gate.process(0, &mut expected);
+        for i in 0..257 {
+            assert_eq!(buf[i].to_bits(), expected[i].to_bits(), "mismatch at {i}");
+        }
+
+        // If parameters is Some but index is None, Retrigger::process is a no-op,
+        // so Engine::process must still copy the underlying track samples.
+        let (_, rx2) = RingBuffer::new(8);
+        let (fp2, _) = RingBuffer::new(8);
+        let mut partial = Engine::new(Arc::new(vec![0.25, -0.5, 0.75, -1.0]), rx2, fp2);
+        partial.playing = true;
+        partial.retrigger.parameters = Some(RetriggerParameters::new(0, dur, 0.9));
+        partial.retrigger.index = None;
+        let mut out = vec![0.0; 4];
+        partial.process(&mut out);
+        assert_eq!(out, vec![0.25, -0.5, 0.75, -1.0]);
     }
 }
